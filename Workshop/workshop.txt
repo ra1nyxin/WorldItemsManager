@@ -1,0 +1,7 @@
+version=1
+title=WorldItemsManager
+description=Manage ground items in loaded areas near players. Press N to open the menu and collect one, half, or all items of a type.
+description=The window displays scan duration and can remove nearby zombie corpses after confirmation. Personal carry capacity is set to 32.
+description=Scan range: 128 tiles around online players, levels -4 to 7. N is also the default vehicle engine key.
+tags=Build 42;Interface;QoL
+visibility=public
