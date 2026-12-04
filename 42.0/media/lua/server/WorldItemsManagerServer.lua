@@ -2,6 +2,7 @@ local MODULE = "WorldItemsManager"
 local RADIUS = 128
 local MIN_Z, MAX_Z = -4, 7
 local BUDGET = 2000
+local CHUNK_SIZE = 8
 local jobs = {}
 local snapshots = {}
 
@@ -28,8 +29,20 @@ local function startScan(player, request, deleting)
         origins[1] = {x = math.floor(player:getX()), y = math.floor(player:getY())}
     end
     if #origins == 0 then return end
-    snapshots[player] = nil
-    jobs[player] = {request = request, origins = origins, origin = 1, x = -RADIUS, y = -RADIUS, z = MIN_Z, groups = {}, seen = {}, deleting = deleting, removed = 0, started = getTimestampMs()}
+    local chunks, seenChunks = {}, {}
+    for _, origin in ipairs(origins) do
+        for cy = math.floor((origin.y - RADIUS) / CHUNK_SIZE), math.floor((origin.y + RADIUS) / CHUNK_SIZE) do
+            for cx = math.floor((origin.x - RADIUS) / CHUNK_SIZE), math.floor((origin.x + RADIUS) / CHUNK_SIZE) do
+                local key = cx .. ":" .. cy
+                if not seenChunks[key] then
+                    seenChunks[key] = true
+                    chunks[#chunks + 1] = {x = cx * CHUNK_SIZE, y = cy * CHUNK_SIZE}
+                end
+            end
+        end
+    end
+    if not deleting then snapshots[player] = nil end
+    jobs[player] = {request = request, origins = origins, chunks = chunks, chunk = 1, x = 0, y = 0, z = MIN_Z, groups = {}, seen = {}, deleting = deleting, removed = 0, started = getTimestampMs()}
 end
 
 local function addSquare(job, square)
@@ -70,12 +83,19 @@ local function advance(job)
     if job.z <= MAX_Z then return end
     job.z = MIN_Z
     job.x = job.x + 1
-    if job.x <= RADIUS then return end
-    job.x = -RADIUS
+    if job.x < CHUNK_SIZE then return end
+    job.x = 0
     job.y = job.y + 1
-    if job.y <= RADIUS then return end
-    job.y = -RADIUS
-    job.origin = job.origin + 1
+    if job.y < CHUNK_SIZE then return end
+    job.y = 0
+    job.chunk = job.chunk + 1
+end
+
+local function inRange(job, x, y)
+    for _, origin in ipairs(job.origins) do
+        if math.abs(x - origin.x) <= RADIUS and math.abs(y - origin.y) <= RADIUS then return true end
+    end
+    return false
 end
 
 local function finishScan(player, job)
@@ -101,36 +121,49 @@ end
 local function takeItems(player, args)
     local snapshot = snapshots[player]
     local group = snapshot and snapshot[args.type]
-    if not group then return end
+    if not group then
+        send(player, "taken", {request = args.request, type = args.type, count = 0, remaining = 0})
+        return
+    end
     local amount = args.mode == "one" and 1 or args.mode == "half" and math.ceil(#group / 2) or args.mode == "all" and #group or 0
     local moved = 0
+    local kept = {}
     for _, ref in ipairs(group) do
-        if moved >= amount then break end
-        local square = getCell():getGridSquare(ref.x, ref.y, ref.z)
-        local objects = square and square:getWorldObjects()
-        if objects then
-            for i = objects:size() - 1, 0, -1 do
-                local object = objects:get(i)
-                local item = object and object:getItem()
-                if item and item:getID() == ref.id and item:getFullType() == args.type then
-                    local removed = square:transmitRemoveItemFromSquare(object)
-                    if removed and removed >= 0 then
-                        item:setWorldItem(nil)
-                        local added = player:getInventory():AddItem(item)
-                        if added then
-                            if isServer() then sendAddItemToContainer(player:getInventory(), item) end
-                            moved = moved + 1
-                        else
-                            print("[WorldItemsManager] Failed to add item to inventory: " .. tostring(ref.id))
+        if moved >= amount then
+            kept[#kept + 1] = ref
+        else
+            local square = getCell():getGridSquare(ref.x, ref.y, ref.z)
+            local objects = square and square:getWorldObjects()
+            local found, removeRef = false, false
+            if objects then
+                for i = objects:size() - 1, 0, -1 do
+                    local object = objects:get(i)
+                    local item = object and object:getItem()
+                    if item and item:getID() == ref.id and item:getFullType() == args.type then
+                        found = true
+                        local removed = square:transmitRemoveItemFromSquare(object)
+                        if removed and removed >= 0 then
+                            removeRef = true
+                            item:setWorldItem(nil)
+                            local added = player:getInventory():AddItem(item)
+                            if added then
+                                if isServer() then sendAddItemToContainer(player:getInventory(), item) end
+                                moved = moved + 1
+                            else
+                                print("[WorldItemsManager] Failed to add item to inventory: " .. tostring(ref.id))
+                            end
                         end
+                        break
                     end
-                    break
                 end
             end
+            if square and not found then removeRef = true end
+            if not removeRef then kept[#kept + 1] = ref end
         end
     end
-    send(player, "taken", {count = moved})
-    startScan(player, args.request)
+    local remaining = #kept
+    snapshot[args.type] = remaining > 0 and kept or nil
+    send(player, "taken", {request = args.request, type = args.type, count = moved, remaining = remaining})
 end
 
 local function onCommand(module, command, player, args)
@@ -171,11 +204,25 @@ local function onTick()
             jobs[player] = nil
             snapshots[player] = nil
         else
+            local cell = getCell()
+            local checkedChunk, loaded
             for i = 1, BUDGET do
-                local origin = job.origins[job.origin]
-                if not origin then finishScan(player, job); break end
-                addSquare(job, getCell():getGridSquare(origin.x + job.x, origin.y + job.y, job.z))
-                advance(job)
+                local chunk = job.chunks[job.chunk]
+                if not chunk then finishScan(player, job); break end
+                if checkedChunk ~= job.chunk then
+                    checkedChunk = job.chunk
+                    -- Preserve the old square lookup for negative coordinates.
+                    loaded = chunk.x < 0 or chunk.y < 0 or cell:getChunkForGridSquare(chunk.x, chunk.y, 0) ~= nil
+                end
+                if not loaded then
+                    job.chunk = job.chunk + 1
+                    job.x, job.y, job.z = 0, 0, MIN_Z
+                else
+                    local x, y = chunk.x + job.x, chunk.y + job.y
+                    if job.z == MIN_Z then job.inRange = inRange(job, x, y) end
+                    if job.inRange then addSquare(job, cell:getGridSquare(x, y, job.z)) end
+                    advance(job)
+                end
             end
         end
     end

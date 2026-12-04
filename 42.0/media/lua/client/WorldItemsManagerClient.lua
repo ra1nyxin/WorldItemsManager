@@ -8,6 +8,13 @@ local window
 local sequence = 0
 local WorldItemsWindow = ISCollapsableWindow:derive("WorldItemsWindow")
 
+local function sortItems(list)
+    list:sort(function(a, b)
+        if a.item.count ~= b.item.count then return a.item.count > b.item.count end
+        return a.item.type < b.item.type
+    end)
+end
+
 local function sendCommand(player, command, args)
     if isClient() then
         sendClientCommand(player, MODULE, command, args)
@@ -95,8 +102,7 @@ function WorldItemsWindow:onRowClick(x, y)
     local button = math.floor((x - start) / 60) + 1
     if x < start or button < 1 or button > 3 or (x - start) % 60 >= 55 then return end
     self.owner.busy = true
-    self.owner.status = "Calculating..."
-    self:clear()
+    self.owner.status = "Taking items..."
     sequence = sequence + 1
     self.owner.request = sequence
     sendCommand(self.owner.player, "take", {type = row.item.type, mode = ({"one", "half", "all"})[button], request = sequence})
@@ -152,8 +158,26 @@ local function onServer(module, command, args)
             window.list:addItem(name .. "  x" .. tostring(entry.count), entry)
         end
     elseif command == "complete" then
+        sortItems(window.list)
         window.busy = false
         window.status = string.format("Scanned nearby loaded areas (128 tiles, Z -4 to 7) in %.2f s", args.seconds or 0)
+    elseif command == "taken" then
+        for i, row in ipairs(window.list.items) do
+            if row.item.type == args.type then
+                if args.remaining <= 0 then
+                    window.list:removeItemByIndex(i)
+                else
+                    row.item.count = args.remaining
+                    local script = getScriptManager():FindItem(args.type)
+                    local name = script and script:getDisplayName() or args.type
+                    row.text = name .. "  x" .. tostring(args.remaining)
+                end
+                break
+            end
+        end
+        sortItems(window.list)
+        window.busy = false
+        window.status = string.format("Taken: %d", args.count or 0)
     elseif command == "deleted" then
         window.busy = false
         window.status = string.format("Deleted %d zombie corpses in %.2f s (128 tiles, Z -4 to 7)", args.count or 0, args.seconds or 0)
