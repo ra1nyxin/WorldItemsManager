@@ -112,7 +112,11 @@ function WorldItemsWindow:scan()
     sequence = sequence + 1
     self.request = sequence
     self.busy = true
-    self.status = "Calculating..."
+    self.status = "Scanning squares: 0"
+    self.scanBatches = {}
+    self.scanBatchCount = 0
+    self.scanComplete = nil
+    self.scanned = 0
     self.list:clear()
     sendCommand(self.player, "scan", {request = sequence})
 end
@@ -132,7 +136,7 @@ function WorldItemsWindow:new(player)
     local o = ISCollapsableWindow.new(self, 80, 80, 620, 500)
     o.player = player
     o.title = "World Items Manager"
-    o.status = "Calculating..."
+    o.status = "Scanning squares: 0"
     o.resizable = true
     o.minimumWidth = 500
     o.minimumHeight = 250
@@ -148,19 +152,36 @@ local function onKey(key)
     window:scan()
 end
 
+local function finishResults()
+    local complete = window.scanComplete
+    if not complete or window.scanBatchCount < complete.batches then return end
+    sortItems(window.list)
+    window.scanComplete = nil
+    window.busy = false
+    window.status = string.format("Scanned nearby loaded areas (128 tiles, Z -4 to 7) in %.2f s", complete.seconds or 0)
+end
+
 local function onServer(module, command, args)
     if module ~= MODULE or not window or not args then return end
     if args.request and args.request ~= window.request then return end
     if command == "results" then
+        if not window.scanBatches or window.scanBatches[args.index] then return end
+        window.scanBatches[args.index] = true
+        window.scanBatchCount = window.scanBatchCount + 1
         for _, entry in ipairs(args.items) do
             local script = getScriptManager():FindItem(entry.type)
             local name = script and script:getDisplayName() or entry.type
             window.list:addItem(name .. "  x" .. tostring(entry.count), entry)
         end
+        finishResults()
     elseif command == "complete" then
-        sortItems(window.list)
-        window.busy = false
-        window.status = string.format("Scanned nearby loaded areas (128 tiles, Z -4 to 7) in %.2f s", args.seconds or 0)
+        window.scanComplete = args
+        finishResults()
+    elseif command == "progress" then
+        if window.busy and not window.scanComplete and args.scanned > (window.scanned or 0) then
+            window.scanned = args.scanned
+            window.status = string.format("Scanning squares: %d", args.scanned)
+        end
     elseif command == "taken" then
         for i, row in ipairs(window.list.items) do
             if row.item.type == args.type then

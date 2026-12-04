@@ -3,6 +3,7 @@ local RADIUS = 128
 local MIN_Z, MAX_Z = -4, 7
 local BUDGET = 2000
 local CHUNK_SIZE = 8
+local PROGRESS_INTERVAL_MS = 500
 local jobs = {}
 local snapshots = {}
 
@@ -42,7 +43,8 @@ local function startScan(player, request, deleting)
         end
     end
     if not deleting then snapshots[player] = nil end
-    jobs[player] = {request = request, origins = origins, chunks = chunks, chunk = 1, x = 0, y = 0, z = MIN_Z, groups = {}, seen = {}, deleting = deleting, removed = 0, started = getTimestampMs()}
+    local now = getTimestampMs()
+    jobs[player] = {request = request, origins = origins, chunks = chunks, chunk = 1, x = 0, y = 0, z = MIN_Z, groups = {}, seen = {}, deleting = deleting, removed = 0, started = now, lastProgress = now, scanned = 0}
 end
 
 local function addSquare(job, square)
@@ -105,16 +107,19 @@ local function finishScan(player, job)
         return
     end
     snapshots[player] = job.groups
-    local batch = {}
+    local batches, batch = {}, {}
     for kind, group in pairs(job.groups) do
         batch[#batch + 1] = {type = kind, count = #group}
         if #batch >= 40 then
-            send(player, "results", {request = job.request, items = batch})
+            batches[#batches + 1] = batch
             batch = {}
         end
     end
-    if #batch > 0 then send(player, "results", {request = job.request, items = batch}) end
-    send(player, "complete", {request = job.request, seconds = (getTimestampMs() - job.started) / 1000})
+    if #batch > 0 then batches[#batches + 1] = batch end
+    for i, items in ipairs(batches) do
+        send(player, "results", {request = job.request, index = i, items = items})
+    end
+    send(player, "complete", {request = job.request, batches = #batches, seconds = (getTimestampMs() - job.started) / 1000})
     jobs[player] = nil
 end
 
@@ -220,8 +225,18 @@ local function onTick()
                 else
                     local x, y = chunk.x + job.x, chunk.y + job.y
                     if job.z == MIN_Z then job.inRange = inRange(job, x, y) end
-                    if job.inRange then addSquare(job, cell:getGridSquare(x, y, job.z)) end
+                    if job.inRange then
+                        addSquare(job, cell:getGridSquare(x, y, job.z))
+                        job.scanned = job.scanned + 1
+                    end
                     advance(job)
+                end
+            end
+            if jobs[player] == job and not job.deleting then
+                local now = getTimestampMs()
+                if now - job.lastProgress >= PROGRESS_INTERVAL_MS then
+                    job.lastProgress = now
+                    send(player, "progress", {request = job.request, scanned = job.scanned})
                 end
             end
         end
